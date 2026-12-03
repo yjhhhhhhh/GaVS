@@ -72,7 +72,12 @@ def parse_args(argv=None):
     parser.add_argument("--fps", type=float, default=24, help="Target extraction and export FPS")
     parser.add_argument("--start", default="0", help="Start time in seconds or hh:mm:ss")
     parser.add_argument("--duration", type=float, help="Optional clip duration in seconds")
-    parser.add_argument("--mapper", choices=("colmap", "glomap", "pycolmap-global"), default="colmap")
+    parser.add_argument(
+        "--mapper",
+        choices=("colmap", "colmap-global", "glomap", "pycolmap-global"),
+        default="colmap",
+        help="colmap: incremental mapper; colmap-global: COLMAP 4.x built-in GLOMAP (global_mapper)",
+    )
     parser.add_argument("--matcher", choices=("sequential", "exhaustive"), default="sequential")
     parser.add_argument("--view-graph-calibrator", action="store_true")
     parser.add_argument("--allow-multiple-models", action="store_true")

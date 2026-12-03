@@ -190,6 +190,7 @@ def generate_dynamic_masks(args):
         if args.device.startswith("cuda") and not torch.cuda.is_available():
             raise RuntimeError("CUDA is unavailable for Mask R-CNN. Use --device cpu.")
         model = maskrcnn_resnet50_fpn(weights=MaskRCNN_ResNet50_FPN_Weights.DEFAULT).eval().to(args.device)
+    coverages = []
     for i, path in enumerate(files):
         target = read_rgb(path)
         h, w = target.shape[:2]
@@ -237,8 +238,24 @@ def generate_dynamic_masks(args):
         if args.mask_dilate:
             kernel = np.ones((2 * args.mask_dilate + 1,) * 2, np.uint8)
             mask = cv2.dilate(mask, kernel)
+        coverages.append(float((mask > 0).mean()) * 100.0)
         save_array(args.masks_dir / path.name, mask, args.overwrite)
         print(f"masks {i + 1}/{len(files)}: {path.name}", flush=True)
+    if coverages:
+        stats = {
+            "mask_method": args.mask_method,
+            "mask_prompt": args.mask_prompt if args.mask_method == "gsam2" else None,
+            "frames": len(files),
+            "avg_fg_coverage_pct": round(float(np.mean(coverages)), 2),
+            "min_fg_coverage_pct": round(float(np.min(coverages)), 2),
+            "max_fg_coverage_pct": round(float(np.max(coverages)), 2),
+        }
+        write_json(args.work_dir / "masks_stats.json", stats, overwrite=True)
+        print(
+            f"Foreground mask coverage: avg={stats['avg_fg_coverage_pct']:.2f}% "
+            f"(min={stats['min_fg_coverage_pct']:.2f}%, max={stats['max_fg_coverage_pct']:.2f}%)",
+            flush=True,
+        )
 
 
 def program_options(program, subcommand, *names):
@@ -310,13 +327,25 @@ def reconstruct_scene(args):
         best.write(str(target))
         print(f"pycolmap.global_mapping registered {len(best.images)}/{len(files)} frames", flush=True)
         return
-    if args.mapper == "glomap":
+    if args.mapper == "colmap-global":
+        mapper_prog, mapper_subcmd = args.colmap, "global_mapper"
+        command = [args.colmap, "global_mapper"]
+    elif args.mapper == "glomap":
         require_program(args.glomap)
+        mapper_prog, mapper_subcmd = args.glomap, "mapper"
         command = [args.glomap, "mapper"]
     else:
+        mapper_prog, mapper_subcmd = args.colmap, "mapper"
         command = [args.colmap, "mapper"]
-    mapper_image_option = program_options(args.colmap if args.mapper == "colmap" else args.glomap,
-                                          "mapper", "--image_path")
+    try:
+        mapper_image_option = program_options(mapper_prog, mapper_subcmd, "--image_path")
+    except subprocess.CalledProcessError as exc:
+        if args.mapper == "colmap-global":
+            raise RuntimeError(
+                "`colmap global_mapper` is unavailable in this COLMAP build (requires COLMAP >= 4.0). "
+                "Use --mapper colmap, --mapper glomap, or --mapper pycolmap-global."
+            ) from exc
+        raise
     mapper_cmd = command + ["--database_path", database, mapper_image_option, args.frames_dir,
                             "--output_path", args.sparse_dir]
     if args.mapper == "colmap" and not args.allow_multiple_models:
@@ -645,14 +674,18 @@ def validate_scene(args):
     for step, name in (("masks", "mask_method"), ("inpaint", "inpaint_method")):
         record = args.work_dir / "steps" / (step + ".json")
         methods[name] = json.loads(record.read_text(encoding="utf-8"))["arguments"][name] if record.exists() else "unknown"
+    fg_coverages = [float((read_mask(directory / "fg_mask" / name, (864, 480)) > 0).mean()) * 100.0 for name in names]
+    avg_fg_cov = round(float(np.mean(fg_coverages)), 2)
     used_paper_modules = methods.get("mask_method") == "gsam2" and methods.get("inpaint_method") == "propainter"
     note = ("Grounded-SAM-2 + ProPainter preprocessing completed (without gyro rolling-shutter compensation)."
             if used_paper_modules
             else "Basic motion/Telea/temporal methods are approximations; use gsam2 + propainter for paper-grade preprocessing.")
     report = {"frames": len(files), "points": len(points), **methods, "fps": data["fps"],
+              "avg_fg_coverage_pct": avg_fg_cov,
               "rolling_shutter_compensated": False, "note": note}
     write_json(directory / "pipeline_report.json", report, args.overwrite)
-    print(f"Validated {len(files)} frames, {len(points)} sparse points in {directory}", flush=True)
+    print(f"Validated {len(files)} frames, {len(points)} sparse points, "
+          f"avg fg mask coverage={avg_fg_cov:.2f}% in {directory}", flush=True)
     train_dir = args.run_dir if args.run_dir is not None else directory.parent / (directory.name + '_results')
     wandb_dir = train_dir / "wandb"
     print("Training (Linux; activate the GaVS environment, run from GaVS root, and check pretrained weight path):\n" +
@@ -691,7 +724,8 @@ def parse_args(argv=None):
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--colmap", default="colmap")
     parser.add_argument("--glomap", default="glomap")
-    parser.add_argument("--mapper", choices=("colmap", "glomap", "pycolmap-global"), default="colmap")
+    parser.add_argument("--mapper", choices=("colmap", "colmap-global", "glomap", "pycolmap-global"), default="colmap",
+                        help="colmap: incremental mapper; colmap-global: COLMAP 4.x built-in GLOMAP (global_mapper)")
     parser.add_argument("--matcher", choices=("sequential", "exhaustive"), default="sequential")
     parser.add_argument("--view-graph-calibrator", action="store_true",
                         help="Run colmap view_graph_calibrator before mapping (non-fatal if unsupported)")

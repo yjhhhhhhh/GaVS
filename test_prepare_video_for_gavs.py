@@ -144,6 +144,52 @@ class PipelineContractTests(unittest.TestCase):
         self.assertNotIn("--input_path", mapper_cmd)
         self.assertEqual(mapper_cmd[mapper_cmd.index("--image_path") + 1], str(args.frames_dir))
 
+    def test_reconstruct_colmap_global_mapper_and_exhaustive_matcher(self):
+        args = self.args(
+            "--colmap", "colmap",
+            "--mapper", "colmap-global",
+            "--matcher", "exhaustive",
+            "--view-graph-calibrator",
+            "--sfm-gpu",
+        )
+        rgb = np.zeros((480, 864, 3), np.uint8)
+        mask = np.zeros((480, 864), np.uint8)
+        pipeline.save_array(args.frames_dir / "00000.png", rgb, False)
+        pipeline.save_array(args.masks_dir / "00000.png", mask, False)
+
+        recorded = []
+
+        def fake_run(cmd, **kwargs):
+            if "-h" in cmd:
+                if cmd[1] == "feature_extractor":
+                    out = "--FeatureExtraction.use_gpu arg (=1)"
+                elif cmd[1] == "exhaustive_matcher":
+                    out = "--FeatureMatching.use_gpu arg (=1)"
+                elif cmd[1] == "global_mapper":
+                    out = "--database_path arg\n--image_path arg\n--output_path arg\n"
+                else:
+                    out = ""
+                return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+            recorded.append([str(part) for part in cmd])
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with patch.object(pipeline.shutil, "which", return_value="/usr/bin/colmap"), \
+             patch.object(pipeline.subprocess, "run", side_effect=fake_run), \
+             contextlib.redirect_stdout(io.StringIO()):
+            pipeline.reconstruct_scene(args)
+
+        subcmds = [cmd[:2] for cmd in recorded]
+        self.assertEqual(subcmds, [
+            ["colmap", "feature_extractor"],
+            ["colmap", "exhaustive_matcher"],
+            ["colmap", "view_graph_calibrator"],
+            ["colmap", "global_mapper"],
+        ])
+        gm_cmd = recorded[-1]
+        self.assertIn("--image_path", gm_cmd)
+        self.assertEqual(gm_cmd[gm_cmd.index("--image_path") + 1], str(args.frames_dir))
+        self.assertNotIn("--Mapper.multiple_models", gm_cmd)
+
     def test_default_unified_run_dir_layout_and_hydra_resolver(self):
         from misc.run_dir import DEFAULT_RESULTS_ROOT, build_run_dir, resolve_run_dir_from_data_path, sanitize_video_name
         import run_gavs_pipeline as launcher
