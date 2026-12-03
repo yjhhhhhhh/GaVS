@@ -393,6 +393,51 @@ class PipelineContractTests(unittest.TestCase):
         self.assertIn("--propainter-root", preprocess_cmd)
         self.assertIn("--view-graph-calibrator", preprocess_cmd)
 
+    def test_smooth_unwrap_pose_jumps_handles_two_cluster_rigid_offset(self):
+        import ast
+        import math
+
+        src = (pipeline.ROOT / "datasets" / "smooth.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        ns = {"np": np}
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name in ("_invert_se3", "_project_se3", "unwrap_pose_jumps"):
+                exec(compile(ast.Module(body=[node], type_ignores=[]), "datasets/smooth.py", "exec"), ns)
+
+        unwrap = ns["unwrap_pose_jumps"]
+        L = 240
+        true_poses = np.zeros((L, 4, 4), dtype=np.float64)
+        for t in range(L):
+            yaw = 0.01 * math.sin(t / 15.0)
+            c, s = math.cos(yaw), math.sin(yaw)
+            T = np.eye(4)
+            T[:3, :3] = [[c, 0, s], [0, 1, 0], [-s, 0, c]]
+            T[:3, 3] = [0.002 * t, 0.005 * math.sin(t / 5.0), 0.001 * t]
+            true_poses[t] = T
+
+        theta = math.radians(109.72)
+        M = np.eye(4)
+        M[:3, :3] = [[1, 0, 0], [0, math.cos(theta), -math.sin(theta)], [0, math.sin(theta), math.cos(theta)]]
+        M[:3, 3] = [1.5, -6.5, 7.4]
+        cluster_b = {79, 80, 82, 83, 84, 85, 86, 88, 89, 90, 91} | set(range(93, L))
+        corrupted = true_poses.copy()
+        for t in cluster_b:
+            corrupted[t] = M @ true_poses[t]
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            cont, align = unwrap(corrupted)
+        for t in range(L):
+            np.testing.assert_allclose(align[t] @ cont[t], corrupted[t], atol=1e-6)
+        dp = np.linalg.norm(np.diff(cont[:, :3, 3], axis=0), axis=1)
+        cos_a = np.clip((np.einsum("nij,nij->n", cont[:-1, :3, :3], cont[1:, :3, :3]) - 1.0) * 0.5, -1.0, 1.0)
+        dang = np.degrees(np.arccos(cos_a))
+        self.assertLess(float(dp.max()), 0.01)
+        self.assertLess(float(dang.max()), 0.5)
+
+        cont_clean, align_clean = unwrap(true_poses)
+        np.testing.assert_allclose(cont_clean, true_poses, atol=1e-12)
+        np.testing.assert_allclose(align_clean, np.broadcast_to(np.eye(4), (L, 4, 4)), atol=1e-12)
+
     def test_motion_masks_and_telea_preserve_center_and_binary_masks(self):
         args = self.args("--mask-dilate", "0", "--inpaint-method", "telea")
         rng = np.random.default_rng(21)

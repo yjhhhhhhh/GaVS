@@ -72,10 +72,83 @@ def weighted_pose(window, weights, rotation_mode):
     pose = np.concatenate([t, r], axis=0)
     return pose
 
-def smooth_trajectory(raw_frames, smooth_window=59, stability=5):
-    poses_mat = np.array([frame['transform_matrix'] for frame in raw_frames])
+def _invert_se3(T):
+    inv = np.eye(4, dtype=np.float64)
+    Rt = T[:3, :3].T
+    inv[:3, :3] = Rt
+    inv[:3, 3] = -Rt @ T[:3, 3]
+    return inv
 
-    poses_vec = mat2vec(poses_mat, rotation_mode='euler')
+
+def _project_se3(T):
+    out = np.eye(4, dtype=np.float64)
+    u, _, vt = np.linalg.svd(T[:3, :3])
+    rot = u @ vt
+    if np.linalg.det(rot) < 0:
+        u[:, -1] *= -1
+        rot = u @ vt
+    out[:3, :3] = rot
+    out[:3, 3] = T[:3, 3]
+    return out
+
+
+def unwrap_pose_jumps(poses_mat, min_pos_jump=0.2, min_rot_jump_deg=15.0, mad_multiplier=20.0):
+    """Align rigidly offset pose segments into one continuous frame before smoothing.
+
+    Returns (continuous_poses, frame_transforms) such that
+    frame_transforms[t] @ continuous_poses[t] == poses_mat[t] for every frame t.
+    When no jumps exist, frame_transforms[t] is identity and poses are untouched.
+    """
+    poses = np.asarray(poses_mat, dtype=np.float64)
+    L = poses.shape[0]
+    identities = np.broadcast_to(np.eye(4, dtype=np.float64), (L, 4, 4)).copy()
+    if L < 3:
+        return poses.copy(), identities
+
+    pos = poses[:, :3, 3]
+    dp = np.linalg.norm(np.diff(pos, axis=0), axis=1)
+    rot = poses[:, :3, :3]
+    cos_a = np.clip((np.einsum("nij,nij->n", rot[:-1], rot[1:]) - 1.0) * 0.5, -1.0, 1.0)
+    dang = np.degrees(np.arccos(cos_a))
+
+    pos_thresh = max(min_pos_jump, mad_multiplier * float(np.median(dp)))
+    rot_thresh = max(min_rot_jump_deg, mad_multiplier * float(np.median(dang)))
+    is_jump = (dp > pos_thresh) | (dang > rot_thresh)
+
+    if not np.any(is_jump):
+        return poses.copy(), identities
+
+    jump_indices = [int(i) for i in np.flatnonzero(is_jump)]
+    print(
+        f"[smooth_trajectory] Detected {len(jump_indices)} pose jump(s) at transitions "
+        f"{jump_indices[:12]}{'...' if len(jump_indices) > 12 else ''}; "
+        "unwrapping into a continuous trajectory before smoothing."
+    )
+
+    cont = np.empty_like(poses)
+    align = np.empty_like(poses)
+    cont[0] = poses[0]
+    align[0] = np.eye(4, dtype=np.float64)
+    last_rel = np.eye(4, dtype=np.float64)
+
+    for i in range(L - 1):
+        if not is_jump[i]:
+            align[i + 1] = align[i]
+            cont[i + 1] = _project_se3(_invert_se3(align[i + 1]) @ poses[i + 1])
+            last_rel = _project_se3(_invert_se3(cont[i]) @ cont[i + 1])
+        else:
+            pred = _project_se3(cont[i] @ last_rel)
+            align[i + 1] = _project_se3(poses[i + 1] @ _invert_se3(pred))
+            cont[i + 1] = pred
+
+    return cont, align
+
+
+def smooth_trajectory(raw_frames, smooth_window=59, stability=5):
+    poses_mat = np.array([frame['transform_matrix'] for frame in raw_frames], dtype=np.float64)
+    cont_mat, align_mat = unwrap_pose_jumps(poses_mat)
+
+    poses_vec = mat2vec(cont_mat, rotation_mode='quat')
     
     window = smooth_window
     half = window // 2
@@ -91,10 +164,10 @@ def smooth_trajectory(raw_frames, smooth_window=59, stability=5):
         weights /= weights.sum()
 
         vec_window = poses_vec[window_begin:window_end]
-        smooth_vec[t] = weighted_pose(vec_window, weights, rotation_mode='euler')
+        smooth_vec[t] = weighted_pose(vec_window, weights, rotation_mode='quat')
     
-    smooth_mat = vec2mat(smooth_vec, rotation_mode='euler')
-    compensate_mat = inverse_posemat(smooth_mat) @ poses_mat
+    smooth_cont = vec2mat(smooth_vec, rotation_mode='quat')
+    smooth_mat = align_mat @ smooth_cont
     
     smooth_frames = []
     for t in range(0, L):
