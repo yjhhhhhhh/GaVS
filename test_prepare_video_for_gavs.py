@@ -239,6 +239,114 @@ class PipelineContractTests(unittest.TestCase):
         self.assertIn("dataset.stability_window=77", train_cmd)
         self.assertIn("dataset.stability=9.99", train_cmd)
 
+    def test_propainter_segmentation_resume_full_padded_assembly_and_preview(self):
+        from misc.gsam2_masks import save_mask_preview
+        from misc.propainter_inpaint import build_segment_plan, segment_owner
+        import run_gavs_pipeline as launcher
+
+        # Verify segment plans match expected cuts and full coverage
+        p_single = build_segment_plan(120, max_frames=231, overlap=40)
+        self.assertEqual(len(p_single["parts"]), 1)
+        self.assertEqual(p_single["cuts"], [])
+
+        p_421 = build_segment_plan(421, max_frames=231, overlap=40)
+        self.assertEqual([(p["start"], p["end"]) for p in p_421["parts"]], [(0, 231), (191, 421)])
+        self.assertEqual(p_421["cuts"], [211])
+        self.assertEqual(segment_owner(p_421, 210), ("part1", 210))
+        self.assertEqual(segment_owner(p_421, 211), ("part2", 20))
+        self.assertEqual(segment_owner(p_421, 420), ("part2", 229))
+
+        # End-to-end mocked ProPainter run with 6 frames split into 2 segments (max=4, overlap=2)
+        fake_pp = self.root / "ProPainter"
+        fake_pp.mkdir()
+        (fake_pp / "inference_propainter.py").write_text("# stub\n", encoding="utf-8")
+
+        args = self.args(
+            "--inpaint-method", "propainter",
+            "--propainter-root", str(fake_pp),
+            "--pp-max-frames", "4",
+            "--pp-overlap", "2",
+            "--overwrite",
+        )
+        originals = []
+        for i in range(6):
+            rgb = np.full((480, 864, 3), i * 30, dtype=np.uint8)
+            originals.append(rgb)
+            pipeline.save_array(args.scene_images / f"{i:05d}.png", rgb, True)
+            mask = np.zeros((480, 864), dtype=np.uint8)
+            mask[100:150, 200:260] = 255
+            pipeline.save_array(args.scene_masks / f"{i:05d}.png", mask, True)
+
+        called_parts = []
+
+        def fake_pp_run(cmd, cwd=None, check=False):
+            part_dir = Path(cmd[cmd.index("--video") + 1])
+            out_root = Path(cmd[cmd.index("--output") + 1])
+            part_name = part_dir.name
+            called_parts.append(part_name)
+            frames_out = out_root / part_name / "frames"
+            frames_out.mkdir(parents=True, exist_ok=True)
+            # Mark each part with a distinct border value (111 for part1, 222 for part2)
+            # and intentionally perturb the center to verify strict center restoration.
+            fill_val = 111 if part_name == "part1" else 222
+            for local_idx, _ in enumerate(sorted(part_dir.glob("*.png"))):
+                fake_comp = np.full((672, 1056, 3), fill_val, dtype=np.uint8)
+                Image.fromarray(fake_comp).save(frames_out / f"{local_idx:04d}.png")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with patch("misc.propainter_inpaint.subprocess.run", side_effect=fake_pp_run), \
+             contextlib.redirect_stdout(io.StringIO()):
+            pipeline.generate_inpainted_images(args)
+            pipeline.generate_inpainted_masks(args)
+
+        self.assertEqual(called_parts, ["part1", "part2"])
+        # Re-running must reuse completed parts without invoking ProPainter again
+        with patch("misc.propainter_inpaint.subprocess.run", side_effect=fake_pp_run), \
+             contextlib.redirect_stdout(io.StringIO()):
+            pipeline.generate_inpainted_images(args)
+        self.assertEqual(called_parts, ["part1", "part2"])
+
+        # Verify full 1056x672 outputs, exact midpoint cut (cut=3), and preserved 864x480 center
+        for i in range(6):
+            comp = pipeline.read_rgb(args.inpainted_images_dir / f"{i:05d}.png")
+            self.assertEqual(comp.shape, (672, 1056, 3))
+            np.testing.assert_array_equal(comp[96:576, 96:960], originals[i])
+            expected_border = 111 if i < 3 else 222
+            self.assertEqual(int(comp[0, 0, 0]), expected_border)
+            comp_mask = pipeline.read_mask(args.inpainted_masks_dir / f"{i:05d}.png", (1056, 672))
+            self.assertEqual(comp_mask.shape, (672, 1056))
+            self.assertEqual(int(comp_mask[0, 0]), 0)
+            self.assertEqual(int(comp_mask[96 + 120, 96 + 220]), 255)
+
+        # Verify preview helper creates tinted overlay frames
+        preview_dir = self.root / "preview"
+        save_mask_preview(
+            [args.scene_images / "00000.png"],
+            [pipeline.read_mask(args.scene_masks / "00000.png", (864, 480))],
+            preview_dir=preview_dir,
+            preview_video=None,
+        )
+        overlay = pipeline.read_rgb(preview_dir / "00000.png")
+        self.assertEqual(overlay.shape, (480, 864, 3))
+        self.assertGreater(int(overlay[120, 220, 1]), int(overlay[0, 0, 1]))
+
+        # Verify launcher forwards propainter + colmap flags
+        run_args = launcher.parse_args([
+            "--video", str(self.root / "C1094.MP4"),
+            "--results-root", str(self.root / "results_gavs"),
+            "--fps", "59.94",
+            "--mask-method", "gsam2",
+            "--mask-prompt", "water.",
+            "--inpaint-method", "propainter",
+            "--propainter-root", str(fake_pp),
+            "--view-graph-calibrator",
+        ])
+        preprocess_cmd, _, _ = launcher.build_commands(run_args)
+        self.assertIn("--inpaint-method", preprocess_cmd)
+        self.assertEqual(preprocess_cmd[preprocess_cmd.index("--inpaint-method") + 1], "propainter")
+        self.assertIn("--propainter-root", preprocess_cmd)
+        self.assertIn("--view-graph-calibrator", preprocess_cmd)
+
     def test_motion_masks_and_telea_preserve_center_and_binary_masks(self):
         args = self.args("--mask-dilate", "0", "--inpaint-method", "telea")
         rng = np.random.default_rng(21)

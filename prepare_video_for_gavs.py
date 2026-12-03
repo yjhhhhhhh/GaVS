@@ -110,7 +110,7 @@ def extract_frames(args):
     if any(args.frames_dir.glob("*.png")):
         raise RuntimeError("Extraction requires an empty frames directory (also with --overwrite). "
                            "Use a fresh directory to avoid leftover frames from another video.")
-    filters = (f"fps={args.fps},scale=864:480:force_original_aspect_ratio=increase,"
+    filters = (f"fps={args.fps},scale=864:480:force_original_aspect_ratio=increase:flags=lanczos,"
                "crop=864:480,setsar=1")
     command = [args.ffmpeg, "-nostdin", "-n"]
     if args.start:
@@ -158,6 +158,8 @@ def generate_dynamic_masks(args):
     if args.mask_method == "gsam2":
         from misc.gsam2_masks import generate_gsam2_masks
 
+        extraction = args.work_dir / "extraction.json"
+        preview_fps = json.loads(extraction.read_text(encoding="utf-8"))["fps"] if extraction.exists() else args.fps
         gsam2_masks = generate_gsam2_masks(
             frame_paths=files,
             prompt=args.mask_prompt,
@@ -173,6 +175,10 @@ def generate_dynamic_masks(args):
             box_threshold=args.gsam2_box_threshold,
             text_threshold=args.gsam2_text_threshold,
             prompt_frame=args.gsam2_prompt_frame,
+            preview_dir=(args.work_dir / "gsam2_annotated") if args.gsam2_save_annotated else None,
+            preview_video=(args.work_dir / "gsam2_preview.mp4") if args.gsam2_save_annotated else None,
+            ffmpeg=args.ffmpeg,
+            fps=preview_fps,
         )
     elif args.mask_method == "maskrcnn":
         try:
@@ -265,7 +271,8 @@ def reconstruct_scene(args):
         # the complete image name, so `00000.png` maps to `00000.png.png`.
         save_array(sfm_masks / (path.name + ".png"), 255 - mask, args.overwrite)
     feature_gpu = colmap_options(args, "feature_extractor", "SiftExtraction.use_gpu", "FeatureExtraction.use_gpu")
-    match_gpu = colmap_options(args, "sequential_matcher", "SiftMatching.use_gpu", "FeatureMatching.use_gpu")
+    matcher_subcmd = "sequential_matcher" if args.matcher == "sequential" else "exhaustive_matcher"
+    match_gpu = colmap_options(args, matcher_subcmd, "SiftMatching.use_gpu", "FeatureMatching.use_gpu")
     command = [args.colmap, "feature_extractor", "--database_path", database,
                "--image_path", args.frames_dir, "--ImageReader.single_camera", "1",
                "--ImageReader.camera_model", args.camera_model, "--ImageReader.mask_path", sfm_masks,
@@ -273,8 +280,36 @@ def reconstruct_scene(args):
     if args.camera_params:
         command += ["--ImageReader.camera_params", args.camera_params]
     run(command)
-    run([args.colmap, "sequential_matcher", "--database_path", database,
-         "--SequentialMatching.overlap", str(args.match_overlap), f"--{match_gpu}", str(int(args.sfm_gpu))])
+    if args.matcher == "sequential":
+        run([args.colmap, "sequential_matcher", "--database_path", database,
+             "--SequentialMatching.overlap", str(args.match_overlap), f"--{match_gpu}", str(int(args.sfm_gpu))])
+    else:
+        run([args.colmap, "exhaustive_matcher", "--database_path", database,
+             f"--{match_gpu}", str(int(args.sfm_gpu))])
+    if args.view_graph_calibrator:
+        vgc_cmd = [str(args.colmap), "view_graph_calibrator", "--database_path", str(database)]
+        print("$ " + shlex.join(vgc_cmd), flush=True)
+        vgc_res = subprocess.run(vgc_cmd)
+        if vgc_res.returncode != 0:
+            print("Warning: colmap view_graph_calibrator failed or is unsupported in this COLMAP version; continuing.", flush=True)
+    if args.mapper == "pycolmap-global":
+        try:
+            import pycolmap
+        except ImportError as exc:
+            raise RuntimeError("pycolmap is required for --mapper pycolmap-global.") from exc
+        out_global = args.sparse_dir / "_global_tmp"
+        if out_global.exists():
+            shutil.rmtree(out_global)
+        out_global.mkdir(parents=True, exist_ok=True)
+        maps = pycolmap.global_mapping(str(database), str(args.frames_dir), str(out_global))
+        if not maps:
+            raise RuntimeError("pycolmap.global_mapping produced no reconstructed model.")
+        best = max(maps.values(), key=lambda recon: len(recon.images))
+        target = args.sparse_dir / "0"
+        target.mkdir(parents=True, exist_ok=True)
+        best.write(str(target))
+        print(f"pycolmap.global_mapping registered {len(best.images)}/{len(files)} frames", flush=True)
+        return
     if args.mapper == "glomap":
         require_program(args.glomap)
         command = [args.glomap, "mapper"]
@@ -282,8 +317,11 @@ def reconstruct_scene(args):
         command = [args.colmap, "mapper"]
     mapper_image_option = program_options(args.colmap if args.mapper == "colmap" else args.glomap,
                                           "mapper", "--image_path")
-    run(command + ["--database_path", database, mapper_image_option, args.frames_dir,
-                   "--output_path", args.sparse_dir])
+    mapper_cmd = command + ["--database_path", database, mapper_image_option, args.frames_dir,
+                            "--output_path", args.sparse_dir]
+    if args.mapper == "colmap" and not args.allow_multiple_models:
+        mapper_cmd += ["--Mapper.multiple_models", "0"]
+    run(mapper_cmd)
 
 
 def load_raw_model(args):
@@ -436,9 +474,35 @@ def export_metadata(args):
 
 
 def generate_inpainted_images(args):
-    """Fill a 96-pixel border, optionally using neighboring frames before Telea."""
-    cv2 = cv2_module()
+    """Fill a 96-pixel border via ProPainter, neighboring frames + Telea, reflect, or import."""
     files = frames(args.scene_images)
+    if args.inpaint_method == "propainter":
+        from misc.propainter_inpaint import run_propainter_border_inpaint
+
+        extraction = args.work_dir / "extraction.json"
+        fps = json.loads(extraction.read_text(encoding="utf-8"))["fps"] if extraction.exists() else args.fps
+        run_propainter_border_inpaint(
+            scene_image_paths=files,
+            output_dir=args.inpainted_images_dir,
+            work_dir=args.work_dir,
+            repo_root=ROOT,
+            propainter_root=args.propainter_root,
+            python_exe=args.propainter_python,
+            pad=96,
+            pad_mode="reflect",
+            max_frames=args.pp_max_frames,
+            overlap=args.pp_overlap,
+            mask_dilation=args.pp_mask_dilation,
+            ref_stride=args.pp_ref_stride,
+            neighbor_length=args.pp_neighbor_length,
+            subvideo_length=args.pp_subvideo_length,
+            raft_iter=args.pp_raft_iter,
+            fps=fps,
+            fp16=args.pp_fp16,
+            overwrite=args.overwrite,
+        )
+        return
+    cv2 = cv2_module()
     pad, width, height = 96, 1056, 672
     for i, path in enumerate(files):
         original = read_rgb(path)
@@ -484,7 +548,7 @@ def generate_inpainted_images(args):
 
 def generate_inpainted_masks(args):
     """Pad masks with static background, or reflect them with reflected images."""
-    cv2 = cv2_module()
+    cv2 = cv2_module() if args.inpaint_method == "reflect" else None
     for path in frames(args.scene_images):
         if args.inpaint_mask_source_dir:
             mask = read_mask(args.inpaint_mask_source_dir / path.name, (1056, 672))
@@ -493,8 +557,10 @@ def generate_inpainted_masks(args):
                 raise RuntimeError("import completion requires --inpaint-mask-source-dir "
                                    "with 1056x672 masks.")
             mask = read_mask(args.scene_masks / path.name, (864, 480))
-            border_mode = cv2.BORDER_REFLECT_101 if args.inpaint_method == "reflect" else cv2.BORDER_CONSTANT
-            mask = cv2.copyMakeBorder(mask, 96, 96, 96, 96, border_mode, value=0)
+            if args.inpaint_method == "reflect":
+                mask = cv2.copyMakeBorder(mask, 96, 96, 96, 96, cv2.BORDER_REFLECT_101)
+            else:
+                mask = np.pad(mask, ((96, 96), (96, 96)), mode="constant", constant_values=0)
         save_array(args.inpainted_masks_dir / path.name, mask, args.overwrite)
 
 
@@ -579,9 +645,12 @@ def validate_scene(args):
     for step, name in (("masks", "mask_method"), ("inpaint", "inpaint_method")):
         record = args.work_dir / "steps" / (step + ".json")
         methods[name] = json.loads(record.read_text(encoding="utf-8"))["arguments"][name] if record.exists() else "unknown"
+    used_paper_modules = methods.get("mask_method") == "gsam2" and methods.get("inpaint_method") == "propainter"
+    note = ("Grounded-SAM-2 + ProPainter preprocessing completed (without gyro rolling-shutter compensation)."
+            if used_paper_modules
+            else "Basic motion/Telea/temporal methods are approximations; use gsam2 + propainter for paper-grade preprocessing.")
     report = {"frames": len(files), "points": len(points), **methods, "fps": data["fps"],
-              "rolling_shutter_compensated": False,
-              "note": "Basic motion/Telea/temporal methods are approximations, not paper preprocessing."}
+              "rolling_shutter_compensated": False, "note": note}
     write_json(directory / "pipeline_report.json", report, args.overwrite)
     print(f"Validated {len(files)} frames, {len(points)} sparse points in {directory}", flush=True)
     train_dir = args.run_dir if args.run_dir is not None else directory.parent / (directory.name + '_results')
@@ -622,7 +691,12 @@ def parse_args(argv=None):
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--colmap", default="colmap")
     parser.add_argument("--glomap", default="glomap")
-    parser.add_argument("--mapper", choices=("colmap", "glomap"), default="colmap")
+    parser.add_argument("--mapper", choices=("colmap", "glomap", "pycolmap-global"), default="colmap")
+    parser.add_argument("--matcher", choices=("sequential", "exhaustive"), default="sequential")
+    parser.add_argument("--view-graph-calibrator", action="store_true",
+                        help="Run colmap view_graph_calibrator before mapping (non-fatal if unsupported)")
+    parser.add_argument("--allow-multiple-models", action="store_true",
+                        help="Allow COLMAP mapper to split disconnected sub-models (disabled by default)")
     parser.add_argument("--sfm-gpu", action="store_true", help="Enable CUDA SIFT extraction/matching; CPU by default")
     parser.add_argument("--match-overlap", type=int, default=20)
     parser.add_argument("--camera-model", choices=("PINHOLE", "SIMPLE_PINHOLE", "SIMPLE_RADIAL", "RADIAL", "OPENCV"), default="PINHOLE", help="PINHOLE for lens-corrected footage; radial/OPENCV for distorted footage")
@@ -644,6 +718,8 @@ def parse_args(argv=None):
     parser.add_argument("--gsam2-box-threshold", type=float, default=0.30, help="GroundingDINO box threshold")
     parser.add_argument("--gsam2-text-threshold", type=float, default=0.25, help="GroundingDINO text threshold")
     parser.add_argument("--gsam2-prompt-frame", type=int, default=0, help="Initial frame index for GroundingDINO detection")
+    parser.add_argument("--no-gsam2-preview", dest="gsam2_save_annotated", action="store_false", default=True,
+                        help="Disable saving Grounded-SAM-2 overlay preview frames/video in _pipeline/")
     parser.add_argument("--mask-source-dir", type=Path, help="Imported masks for extracted distorted frames, white=foreground")
     parser.add_argument("--mask-score", type=float, default=0.7)
     parser.add_argument("--mask-dilate", type=int, default=3)
@@ -651,8 +727,21 @@ def parse_args(argv=None):
     parser.add_argument("--device", default="cuda:0", help="Mask R-CNN / Grounded-SAM-2 device; use cpu if needed")
     parser.add_argument("--motion-stride", type=int, default=2)
     parser.add_argument("--motion-threshold", type=float, default=30)
-    parser.add_argument("--inpaint-method", choices=("telea", "temporal", "reflect", "import"), default="temporal")
+    parser.add_argument("--inpaint-method", choices=("telea", "temporal", "reflect", "propainter", "import"), default="temporal")
     parser.add_argument("--inpaint-neighbors", type=int, default=3)
+    parser.add_argument("--propainter-root", type=Path,
+                        help="Path to ProPainter repository (auto-searches ./ProPainter and ../preprocess/ProPainter)")
+    parser.add_argument("--propainter-python", default=sys.executable,
+                        help="Python executable for running ProPainter/inference_propainter.py")
+    parser.add_argument("--pp-max-frames", type=int, default=231, help="Max frames per ProPainter segment")
+    parser.add_argument("--pp-overlap", type=int, default=40, help="Overlapping frames between ProPainter segments")
+    parser.add_argument("--pp-subvideo-length", type=int, default=20, help="ProPainter --subvideo_length")
+    parser.add_argument("--pp-ref-stride", type=int, default=15, help="ProPainter --ref_stride")
+    parser.add_argument("--pp-neighbor-length", type=int, default=10, help="ProPainter --neighbor_length")
+    parser.add_argument("--pp-raft-iter", type=int, default=20, help="ProPainter --raft_iter")
+    parser.add_argument("--pp-mask-dilation", type=int, default=0, help="ProPainter --mask_dilation")
+    parser.add_argument("--no-pp-fp16", dest="pp_fp16", action="store_false", default=True,
+                        help="Disable --fp16 for ProPainter inference")
     parser.add_argument("--inpaint-source-dir", type=Path, help="External completion: 1056x672, preserve original 864x480 center")
     parser.add_argument("--inpaint-mask-source-dir", type=Path, help="External 1056x672 foreground masks")
     parser.add_argument("--pretrained-weights", default="./gavs-data/re10k_v2_checkpoints",
@@ -668,8 +757,12 @@ def parse_args(argv=None):
         parser.error("gsam2 thresholds must be in [0, 1] and gsam2-prompt-frame must be >= 0")
     if args.mask_method == "gsam2" and ("all" in args.steps or "masks" in args.steps) and not args.mask_prompt:
         parser.error("--mask-prompt is required for --mask-method gsam2 (e.g. --mask-prompt 'water.')")
-    if min(args.mask_dilate, args.inpaint_neighbors) < 0 or min(args.match_overlap, args.motion_stride) < 1:
-        parser.error("invalid radius, overlap or stride")
+    if min(args.mask_dilate, args.inpaint_neighbors, args.pp_overlap, args.pp_mask_dilation) < 0 or \
+            min(args.match_overlap, args.motion_stride, args.pp_max_frames, args.pp_subvideo_length,
+                args.pp_ref_stride, args.pp_neighbor_length, args.pp_raft_iter) < 1:
+        parser.error("invalid radius, overlap, stride, or ProPainter parameter")
+    if args.pp_overlap >= args.pp_max_frames:
+        parser.error("--pp-overlap must be smaller than --pp-max-frames")
     if args.run_dir is None and args.output_dir is None:
         if args.video is None:
             parser.error("Provide --video (to auto-create a run folder under --results-root), --run-dir, or --output-dir")
@@ -696,7 +789,8 @@ def parse_args(argv=None):
     for key, default in defaults.items():
         setattr(args, key, (getattr(args, key) or default).resolve())
     for key in ("video", "mask_source_dir", "inpaint_source_dir", "inpaint_mask_source_dir",
-                "gsam2_root", "sam2_checkpoint", "gsam2_gdino_config", "gsam2_gdino_checkpoint"):
+                "gsam2_root", "sam2_checkpoint", "gsam2_gdino_config", "gsam2_gdino_checkpoint",
+                "propainter_root"):
         if getattr(args, key):
             setattr(args, key, getattr(args, key).resolve())
     args.scene_images = args.output_dir / "images"

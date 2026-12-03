@@ -72,7 +72,10 @@ def parse_args(argv=None):
     parser.add_argument("--fps", type=float, default=24, help="Target extraction and export FPS")
     parser.add_argument("--start", default="0", help="Start time in seconds or hh:mm:ss")
     parser.add_argument("--duration", type=float, help="Optional clip duration in seconds")
-    parser.add_argument("--mapper", choices=("colmap", "glomap"), default="colmap")
+    parser.add_argument("--mapper", choices=("colmap", "glomap", "pycolmap-global"), default="colmap")
+    parser.add_argument("--matcher", choices=("sequential", "exhaustive"), default="sequential")
+    parser.add_argument("--view-graph-calibrator", action="store_true")
+    parser.add_argument("--allow-multiple-models", action="store_true")
     parser.add_argument("--sfm-gpu", action="store_true", help="Enable CUDA SIFT for COLMAP")
     parser.add_argument(
         "--camera-model",
@@ -96,14 +99,25 @@ def parse_args(argv=None):
     parser.add_argument("--gsam2-box-threshold", type=float, default=0.30)
     parser.add_argument("--gsam2-text-threshold", type=float, default=0.25)
     parser.add_argument("--gsam2-prompt-frame", type=int, default=0)
+    parser.add_argument("--no-gsam2-preview", dest="gsam2_save_annotated", action="store_false", default=True)
     parser.add_argument("--mask-dilate", type=int, default=3)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--mask-source-dir", type=Path)
     parser.add_argument(
         "--inpaint-method",
-        choices=("telea", "temporal", "reflect", "import"),
+        choices=("telea", "temporal", "reflect", "propainter", "import"),
         default="temporal",
     )
+    parser.add_argument("--propainter-root", type=Path)
+    parser.add_argument("--propainter-python")
+    parser.add_argument("--pp-max-frames", type=int, default=231)
+    parser.add_argument("--pp-overlap", type=int, default=40)
+    parser.add_argument("--pp-subvideo-length", type=int, default=20)
+    parser.add_argument("--pp-ref-stride", type=int, default=15)
+    parser.add_argument("--pp-neighbor-length", type=int, default=10)
+    parser.add_argument("--pp-raft-iter", type=int, default=20)
+    parser.add_argument("--pp-mask-dilation", type=int, default=0)
+    parser.add_argument("--no-pp-fp16", dest="pp_fp16", action="store_false", default=True)
     parser.add_argument("--inpaint-source-dir", type=Path)
     parser.add_argument("--inpaint-mask-source-dir", type=Path)
     parser.add_argument("--match-overlap", type=int, help="Default auto-scales from 20 @ 24 FPS")
@@ -189,6 +203,8 @@ def build_commands(args):
         str(args.glomap),
         "--mapper",
         args.mapper,
+        "--matcher",
+        args.matcher,
         "--camera-model",
         args.camera_model,
         "--mask-method",
@@ -216,6 +232,10 @@ def build_commands(args):
         preprocess_cmd += ["--duration", str(args.duration)]
     if args.sfm_gpu:
         preprocess_cmd.append("--sfm-gpu")
+    if args.view_graph_calibrator:
+        preprocess_cmd.append("--view-graph-calibrator")
+    if args.allow_multiple_models:
+        preprocess_cmd.append("--allow-multiple-models")
     if args.mask_method == "gsam2":
         preprocess_cmd += [
             "--mask-prompt",
@@ -235,6 +255,8 @@ def build_commands(args):
             "--gsam2-prompt-frame",
             str(args.gsam2_prompt_frame),
         ]
+        if not args.gsam2_save_annotated:
+            preprocess_cmd.append("--no-gsam2-preview")
         if args.sam2_config:
             preprocess_cmd += ["--sam2-config", args.sam2_config]
         if args.sam2_checkpoint is not None:
@@ -243,6 +265,29 @@ def build_commands(args):
             preprocess_cmd += ["--gsam2-gdino-config", str(args.gsam2_gdino_config.resolve())]
         if args.gsam2_gdino_checkpoint is not None:
             preprocess_cmd += ["--gsam2-gdino-checkpoint", str(args.gsam2_gdino_checkpoint.resolve())]
+    if args.inpaint_method == "propainter":
+        preprocess_cmd += [
+            "--propainter-python",
+            str(args.propainter_python or args.preprocess_python),
+            "--pp-max-frames",
+            str(args.pp_max_frames),
+            "--pp-overlap",
+            str(args.pp_overlap),
+            "--pp-subvideo-length",
+            str(args.pp_subvideo_length),
+            "--pp-ref-stride",
+            str(args.pp_ref_stride),
+            "--pp-neighbor-length",
+            str(args.pp_neighbor_length),
+            "--pp-raft-iter",
+            str(args.pp_raft_iter),
+            "--pp-mask-dilation",
+            str(args.pp_mask_dilation),
+        ]
+        if args.propainter_root is not None:
+            preprocess_cmd += ["--propainter-root", str(args.propainter_root.resolve())]
+        if not args.pp_fp16:
+            preprocess_cmd.append("--no-pp-fp16")
     if args.mask_source_dir is not None:
         preprocess_cmd += ["--mask-source-dir", str(args.mask_source_dir.resolve())]
     if args.inpaint_source_dir is not None:

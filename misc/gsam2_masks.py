@@ -9,11 +9,20 @@ from __future__ import annotations
 
 import inspect
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 
 import numpy as np
 from PIL import Image
+
+DEFAULT_SAM2_FALLBACK_DIRS = (
+    Path("/Data/yanjiahui/datasets/gavs-data/my_data/dance/checkpoints"),
+)
+DEFAULT_GDINO_FALLBACK_CKPTS = (
+    Path("/Data/yanjiahui/datasets/gavs-data/my_data/dance/gdino_checkpoints/groundingdino_swint_ogc.pth"),
+)
 
 DEFAULT_SAM2_CANDIDATES = (
     ("sam2.1_hiera_large.pt", "configs/sam2.1/sam2.1_hiera_l.yaml"),
@@ -54,12 +63,75 @@ def resolve_sam2_weights(
                 return ckpt, cfg
         return ckpt, "configs/sam2.1/sam2.1_hiera_l.yaml"
 
-    ckpt_dir = Path(gsam2_root) / "checkpoints"
-    for filename, cfg in DEFAULT_SAM2_CANDIDATES:
-        candidate = ckpt_dir / filename
-        if candidate.is_file():
-            return candidate, sam2_config or cfg
+    search_dirs = [Path(gsam2_root) / "checkpoints", *DEFAULT_SAM2_FALLBACK_DIRS]
+    for ckpt_dir in search_dirs:
+        for filename, cfg in DEFAULT_SAM2_CANDIDATES:
+            candidate = ckpt_dir / filename
+            if candidate.is_file():
+                return candidate, sam2_config or cfg
     return None, sam2_config or "configs/sam2.1/sam2.1_hiera_l.yaml"
+
+
+def resolve_gdino_checkpoint(
+    gsam2_root: Path,
+    gdino_checkpoint: Path | None,
+) -> Path:
+    if gdino_checkpoint is not None:
+        return Path(gdino_checkpoint).resolve()
+    candidates = [
+        Path(gsam2_root) / "gdino_checkpoints/groundingdino_swint_ogc.pth",
+        *DEFAULT_GDINO_FALLBACK_CKPTS,
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return candidates[0]
+
+
+def save_mask_preview(
+    frame_paths: list[Path],
+    masks: list[np.ndarray],
+    preview_dir: Path,
+    preview_video: Path | None = None,
+    ffmpeg: str = "ffmpeg",
+    fps: float = 24,
+) -> None:
+    """Save translucent green overlay frames (and optional preview MP4) for visual QA."""
+    preview_dir = Path(preview_dir)
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    tint = np.array([40, 230, 120], dtype=np.float32)
+    for idx, (frame_path, mask) in enumerate(zip(frame_paths, masks)):
+        with Image.open(frame_path) as im:
+            rgb = np.asarray(im.convert("RGB"), dtype=np.float32)
+        fg = mask > 127
+        if fg.any():
+            rgb[fg] = rgb[fg] * 0.55 + tint * 0.45
+        Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8)).save(preview_dir / f"{idx:05d}.png")
+
+    if preview_video is not None and (shutil.which(ffmpeg) or Path(ffmpeg).is_file()):
+        preview_video = Path(preview_video)
+        preview_video.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            str(ffmpeg),
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-framerate",
+            str(int(fps) if float(fps).is_integer() else fps),
+            "-i",
+            str(preview_dir / "%05d.png"),
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(preview_video),
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+        if result.returncode == 0:
+            print(f"Grounded-SAM-2 preview saved to {preview_video}", flush=True)
+        else:
+            print(f"Warning: could not encode Grounded-SAM-2 preview video: {result.stderr.strip()}", flush=True)
 
 
 def _ensure_gsam2_on_path(gsam2_root: Path) -> None:
@@ -141,9 +213,8 @@ def _load_grounding_detector(
     device: str,
 ):
     default_cfg = gsam2_root / "grounding_dino/groundingdino/config/GroundingDINO_SwinT_OGC.py"
-    default_ckpt = gsam2_root / "gdino_checkpoints/groundingdino_swint_ogc.pth"
     cfg_path = Path(gdino_config).resolve() if gdino_config else default_cfg
-    ckpt_path = Path(gdino_checkpoint).resolve() if gdino_checkpoint else default_ckpt
+    ckpt_path = resolve_gdino_checkpoint(gsam2_root, gdino_checkpoint)
 
     chosen = backend
     if chosen == "auto":
@@ -202,6 +273,10 @@ def generate_gsam2_masks(
     box_threshold: float = 0.30,
     text_threshold: float = 0.25,
     prompt_frame: int = 0,
+    preview_dir: Path | None = None,
+    preview_video: Path | None = None,
+    ffmpeg: str = "ffmpeg",
+    fps: float = 24,
 ) -> list[np.ndarray]:
     """Run GroundingDINO + SAM 2 video tracking and return binary uint8 masks per frame."""
     try:
@@ -332,6 +407,15 @@ def generate_gsam2_masks(
         print(
             "Warning: dynamic mask covers >75% of the frame; COLMAP may struggle if too little static background remains.",
             flush=True,
+        )
+    if preview_dir is not None:
+        save_mask_preview(
+            frame_paths=frame_paths,
+            masks=per_frame_masks,
+            preview_dir=preview_dir,
+            preview_video=preview_video,
+            ffmpeg=ffmpeg,
+            fps=fps,
         )
     return per_frame_masks
 
