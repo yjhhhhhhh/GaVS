@@ -109,6 +109,136 @@ class PipelineContractTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             self.args("--mask-source-dir", shared, "--masks-dir", shared, "--overwrite")
 
+    def test_reconstruct_passes_image_path_not_input_path_to_mapper(self):
+        args = self.args("--colmap", "colmap")
+        rgb = np.zeros((480, 864, 3), np.uint8)
+        mask = np.zeros((480, 864), np.uint8)
+        pipeline.save_array(args.frames_dir / "00000.png", rgb, False)
+        pipeline.save_array(args.masks_dir / "00000.png", mask, False)
+
+        recorded = []
+
+        def fake_run(cmd, **kwargs):
+            if "-h" in cmd:
+                if cmd[1] == "feature_extractor":
+                    out = "--FeatureExtraction.use_gpu arg (=1)"
+                elif cmd[1] == "sequential_matcher":
+                    out = "--FeatureMatching.use_gpu arg (=1)"
+                elif cmd[1] == "mapper":
+                    # Real colmap mapper -h lists BOTH --input_path (existing model) and --image_path.
+                    out = "--database_path arg\n--image_path arg\n--input_path arg\n--output_path arg\n"
+                else:
+                    out = ""
+                return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+            recorded.append([str(part) for part in cmd])
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with patch.object(pipeline.shutil, "which", return_value="/usr/bin/colmap"), \
+             patch.object(pipeline.subprocess, "run", side_effect=fake_run), \
+             contextlib.redirect_stdout(io.StringIO()):
+            pipeline.reconstruct_scene(args)
+
+        mapper_cmd = recorded[-1]
+        self.assertEqual(mapper_cmd[:2], ["colmap", "mapper"])
+        self.assertIn("--image_path", mapper_cmd)
+        self.assertNotIn("--input_path", mapper_cmd)
+        self.assertEqual(mapper_cmd[mapper_cmd.index("--image_path") + 1], str(args.frames_dir))
+
+    def test_default_unified_run_dir_layout_and_hydra_resolver(self):
+        from misc.run_dir import DEFAULT_RESULTS_ROOT, build_run_dir, resolve_run_dir_from_data_path, sanitize_video_name
+        import run_gavs_pipeline as launcher
+
+        self.assertEqual(DEFAULT_RESULTS_ROOT, "/Data/yanjiahui/results/gavs")
+        self.assertEqual(sanitize_video_name("测试视频 (60fps).mp4".replace(".mp4", "")), "测试视频_60fps")
+
+        # Auto run-dir when only --video is passed
+        args = pipeline.parse_args([
+            "--video", str(self.root / "my clip (1).mp4"),
+            "--results-root", str(self.root / "results_gavs"),
+        ])
+        self.assertIsNotNone(args.run_dir)
+        self.assertEqual(args.run_dir.parent, (self.root / "results_gavs").resolve())
+        self.assertRegex(args.run_dir.name, r"^gavs_my_clip_1_\d{8}_\d{6}$")
+        self.assertEqual(args.output_dir, args.run_dir / "dataset")
+        self.assertEqual(args.work_dir, args.run_dir / "_pipeline")
+
+        # Hydra resolver reuses the exact unified folder when data_path is <run_dir>/dataset
+        reused = resolve_run_dir_from_data_path(args.output_dir, timestamp="20261203_171500",
+                                                results_root=self.root / "results_gavs")
+        self.assertEqual(Path(reused), args.run_dir)
+
+        # Hydra resolver creates gavs_<scene>_<time> under results_root for standalone datasets
+        standalone = resolve_run_dir_from_data_path("./gavs-data/dataset/dynamic_dance",
+                                                    timestamp="20261203_171500",
+                                                    results_root=self.root / "results_gavs")
+        self.assertEqual(Path(standalone), self.root / "results_gavs" / "gavs_dynamic_dance_20261203_171500")
+
+        # Launcher builds unified commands and scales 60 FPS parameters automatically
+        run_args = launcher.parse_args([
+            "--video", str(self.root / "demo60.mp4"),
+            "--results-root", str(self.root / "results_gavs"),
+            "--fps", "60",
+        ])
+        preprocess_cmd, train_cmd, train_env = launcher.build_commands(run_args)
+        self.assertRegex(run_args.run_dir.name, r"^gavs_demo60_\d{8}_\d{6}$")
+        self.assertIn(str(run_args.run_dir), preprocess_cmd)
+        self.assertIn(f"hydra.run.dir={run_args.run_dir}", train_cmd)
+        self.assertIn(f"dataset.data_path={run_args.run_dir / 'dataset'}", train_cmd)
+        self.assertIn("dataset.stability_window=77", train_cmd)
+        self.assertIn("dataset.stability=10", train_cmd)
+        self.assertEqual(train_env["WANDB_DIR"], str(run_args.run_dir / "wandb"))
+
+    def test_gsam2_cli_validation_prompt_normalization_and_mask_saving(self):
+        from misc.gsam2_masks import normalize_prompt, resolve_sam2_weights
+        import run_gavs_pipeline as launcher
+
+        self.assertEqual(normalize_prompt("Water"), "water.")
+        self.assertEqual(normalize_prompt(" water . person "), "water. person.")
+
+        # Missing --mask-prompt must fail cleanly
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.args("--mask-method", "gsam2")
+
+        # Auto-detect local SAM2 checkpoint matching config name
+        fake_root = self.root / "Grounded-SAM-2"
+        (fake_root / "checkpoints").mkdir(parents=True)
+        ckpt = fake_root / "checkpoints" / "sam2.1_hiera_base_plus.pt"
+        ckpt.write_bytes(b"stub")
+        resolved_ckpt, resolved_cfg = resolve_sam2_weights(fake_root, None, None)
+        self.assertEqual(resolved_ckpt, ckpt)
+        self.assertEqual(resolved_cfg, "configs/sam2.1/sam2.1_hiera_b+.yaml")
+
+        # Verify generate_dynamic_masks dispatches to gsam2 and writes binary masks
+        args = self.args("--mask-method", "gsam2", "--mask-prompt", "water.", "--mask-dilate", "0")
+        for i in range(3):
+            pipeline.save_array(args.frames_dir / f"{i:05d}.png", np.zeros((480, 864, 3), np.uint8), False)
+        fake_masks = [np.zeros((480, 864), np.uint8) for _ in range(3)]
+        for m in fake_masks:
+            m[200:400, 100:600] = 255
+        with patch("misc.gsam2_masks.generate_gsam2_masks", return_value=fake_masks) as mocked, \
+             contextlib.redirect_stdout(io.StringIO()):
+            pipeline.generate_dynamic_masks(args)
+        mocked.assert_called_once()
+        self.assertEqual(mocked.call_args.kwargs["prompt"], "water.")
+        for i in range(3):
+            saved = pipeline.read_mask(args.masks_dir / f"{i:05d}.png", (864, 480))
+            np.testing.assert_array_equal(saved, fake_masks[i])
+
+        # Verify launcher forwards gsam2 flags for 59.94 FPS water video
+        run_args = launcher.parse_args([
+            "--video", str(self.root / "C1094.MP4"),
+            "--results-root", str(self.root / "results_gavs"),
+            "--fps", "59.94",
+            "--mask-method", "gsam2",
+            "--mask-prompt", "water.",
+        ])
+        preprocess_cmd, train_cmd, _ = launcher.build_commands(run_args)
+        self.assertIn("--mask-method", preprocess_cmd)
+        self.assertEqual(preprocess_cmd[preprocess_cmd.index("--mask-method") + 1], "gsam2")
+        self.assertEqual(preprocess_cmd[preprocess_cmd.index("--mask-prompt") + 1], "water.")
+        self.assertIn("dataset.stability_window=77", train_cmd)
+        self.assertIn("dataset.stability=9.99", train_cmd)
+
     def test_motion_masks_and_telea_preserve_center_and_binary_masks(self):
         args = self.args("--mask-dilate", "0", "--inpaint-method", "telea")
         rng = np.random.default_rng(21)

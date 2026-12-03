@@ -21,6 +21,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from misc.run_dir import DEFAULT_RESULTS_ROOT, build_run_dir
+
 
 ROOT = Path(__file__).resolve().parent
 STEPS = ("extract", "masks", "reconstruct", "geometry", "metadata",
@@ -148,11 +150,31 @@ def estimate_homography(source, target):
 
 
 def generate_dynamic_masks(args):
-    """Produce foreground masks via motion, Mask R-CNN, static assumption or import."""
+    """Produce foreground masks via Grounded-SAM-2, motion, Mask R-CNN, static assumption or import."""
     files = frames(args.frames_dir)
-    cv2 = cv2_module()
+    cv2 = cv2_module() if (args.mask_method == "motion" or args.mask_dilate) else None
     model = None
-    if args.mask_method == "maskrcnn":
+    gsam2_masks = None
+    if args.mask_method == "gsam2":
+        from misc.gsam2_masks import generate_gsam2_masks
+
+        gsam2_masks = generate_gsam2_masks(
+            frame_paths=files,
+            prompt=args.mask_prompt,
+            gsam2_root=args.gsam2_root,
+            device=args.device,
+            backend=args.gsam2_backend,
+            sam2_config=args.sam2_config,
+            sam2_checkpoint=args.sam2_checkpoint,
+            sam2_hf_model=args.sam2_hf_model,
+            gdino_config=args.gsam2_gdino_config,
+            gdino_checkpoint=args.gsam2_gdino_checkpoint,
+            gdino_hf_model=args.gsam2_hf_model,
+            box_threshold=args.gsam2_box_threshold,
+            text_threshold=args.gsam2_text_threshold,
+            prompt_frame=args.gsam2_prompt_frame,
+        )
+    elif args.mask_method == "maskrcnn":
         try:
             import torch
             from torchvision.models.detection import maskrcnn_resnet50_fpn, MaskRCNN_ResNet50_FPN_Weights
@@ -166,7 +188,9 @@ def generate_dynamic_masks(args):
         target = read_rgb(path)
         h, w = target.shape[:2]
         mask = np.zeros((h, w), np.uint8)
-        if args.mask_method == "import":
+        if args.mask_method == "gsam2":
+            mask = gsam2_masks[i]
+        elif args.mask_method == "import":
             if args.mask_source_dir is None:
                 raise RuntimeError("--mask-source-dir is required for --mask-method import")
             mask = read_mask(args.mask_source_dir / path.name, (w, h))
@@ -257,7 +281,7 @@ def reconstruct_scene(args):
     else:
         command = [args.colmap, "mapper"]
     mapper_image_option = program_options(args.colmap if args.mapper == "colmap" else args.glomap,
-                                          "mapper", "--input_path", "--image_path")
+                                          "mapper", "--image_path")
     run(command + ["--database_path", database, mapper_image_option, args.frames_dir,
                    "--output_path", args.sparse_dir])
 
@@ -560,23 +584,32 @@ def validate_scene(args):
               "note": "Basic motion/Telea/temporal methods are approximations, not paper preprocessing."}
     write_json(directory / "pipeline_report.json", report, args.overwrite)
     print(f"Validated {len(files)} frames, {len(points)} sparse points in {directory}", flush=True)
+    train_dir = args.run_dir if args.run_dir is not None else directory.parent / (directory.name + '_results')
+    wandb_dir = train_dir / "wandb"
     print("Training (Linux; activate the GaVS environment, run from GaVS root, and check pretrained weight path):\n" +
-          "WANDB_MODE=offline " + shlex.join(["python", "train.py", "+experiment=layered_gavs_overfit",
+          f"WANDB_MODE=offline WANDB_DIR={shlex.quote(str(wandb_dir))} " +
+          shlex.join(["python", "train.py", "+experiment=layered_gavs_overfit",
                       'dataset.data_path=' + str(directory),
-                      'hydra.run.dir=' + str(directory.parent / (directory.name + '_results')),
+                      'hydra.run.dir=' + str(train_dir),
                       'train.load_weights_folder=' + args.pretrained_weights,
                       'train.num_gpus=1']))
     if data["fps"] != 24:
-        print("GaVS original evaluate.py encodes at 24 FPS. Re-encode with the FPS in blender.json "
-              "to retain the extracted sequence's duration.")
+        print(f"blender.json records fps={data['fps']}; evaluate.py will encode output videos at this FPS. "
+              "For high FPS (e.g., 60), consider scaling dataset.stability_window and dataset.stability accordingly.")
 
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument("--video", type=Path, help="Input MP4/MOV, required for extract")
-    parser.add_argument("--output-dir", required=True, type=Path, help="Final GaVS scene directory")
+    parser.add_argument("--run-dir", type=Path,
+                        help="Unified run folder (default: <results-root>/gavs_<video_name>_<YYYYMMDD_HHMMSS>); "
+                             "holds dataset/, _pipeline/, and subsequent train/eval outputs")
+    parser.add_argument("--results-root", type=Path, default=Path(DEFAULT_RESULTS_ROOT),
+                        help="Base directory for auto-created gavs_<video_name>_<timestamp> run folders")
+    parser.add_argument("--output-dir", type=Path,
+                        help="Final GaVS scene directory (default: <run-dir>/dataset when using --run-dir or --video)")
     parser.add_argument("--steps", nargs="+", choices=("all",) + STEPS, default=["all"], help="Independent steps, executed in dependency order")
-    parser.add_argument("--work-dir", type=Path, help="Intermediate workspace; default OUTPUT/_pipeline")
+    parser.add_argument("--work-dir", type=Path, help="Intermediate workspace; default <run-dir>/_pipeline or OUTPUT/_pipeline")
     parser.add_argument("--frames-dir", type=Path, help="Extracted distorted frames (not final GaVS images)")
     parser.add_argument("--masks-dir", type=Path, help="Foreground masks for extracted frames")
     parser.add_argument("--sparse-dir", type=Path, help="Raw COLMAP model/database folder")
@@ -594,12 +627,28 @@ def parse_args(argv=None):
     parser.add_argument("--match-overlap", type=int, default=20)
     parser.add_argument("--camera-model", choices=("PINHOLE", "SIMPLE_PINHOLE", "SIMPLE_RADIAL", "RADIAL", "OPENCV"), default="PINHOLE", help="PINHOLE for lens-corrected footage; radial/OPENCV for distorted footage")
     parser.add_argument("--camera-params", help="Optional initial intrinsics in COLMAP camera model order, for the EXTRACTED 864x480 images")
-    parser.add_argument("--mask-method", choices=("motion", "maskrcnn", "static", "import"), default="motion")
+    parser.add_argument("--mask-method", choices=("motion", "maskrcnn", "gsam2", "static", "import"), default="motion")
+    parser.add_argument("--mask-prompt", help="Text prompt for --mask-method gsam2, e.g. 'water.' or 'water. person.'")
+    parser.add_argument("--gsam2-root", type=Path, default=ROOT / "Grounded-SAM-2",
+                        help="Path to the Grounded-SAM-2 repository")
+    parser.add_argument("--gsam2-backend", choices=("auto", "local", "hf"), default="auto",
+                        help="GroundingDINO detector backend for --mask-method gsam2")
+    parser.add_argument("--sam2-config", help="Optional SAM2 Hydra config path (auto-detected from checkpoint when omitted)")
+    parser.add_argument("--sam2-checkpoint", type=Path, help="Optional local SAM2 checkpoint .pt path")
+    parser.add_argument("--sam2-hf-model", default="facebook/sam2.1-hiera-large",
+                        help="HuggingFace SAM2 model ID used if no local SAM2 checkpoint is found")
+    parser.add_argument("--gsam2-gdino-config", type=Path, help="Optional local GroundingDINO config .py path")
+    parser.add_argument("--gsam2-gdino-checkpoint", type=Path, help="Optional local GroundingDINO checkpoint .pth path")
+    parser.add_argument("--gsam2-hf-model", default="IDEA-Research/grounding-dino-tiny",
+                        help="HuggingFace GroundingDINO model ID when using --gsam2-backend hf/auto")
+    parser.add_argument("--gsam2-box-threshold", type=float, default=0.30, help="GroundingDINO box threshold")
+    parser.add_argument("--gsam2-text-threshold", type=float, default=0.25, help="GroundingDINO text threshold")
+    parser.add_argument("--gsam2-prompt-frame", type=int, default=0, help="Initial frame index for GroundingDINO detection")
     parser.add_argument("--mask-source-dir", type=Path, help="Imported masks for extracted distorted frames, white=foreground")
     parser.add_argument("--mask-score", type=float, default=0.7)
     parser.add_argument("--mask-dilate", type=int, default=3)
     parser.add_argument("--dynamic-classes", type=int, nargs="+", default=[1, 2, 3, 4, 6, 7, 8, 17, 18], help="COCO IDs for semantic potential foreground")
-    parser.add_argument("--device", default="cuda:0", help="Mask R-CNN device; use cpu if needed")
+    parser.add_argument("--device", default="cuda:0", help="Mask R-CNN / Grounded-SAM-2 device; use cpu if needed")
     parser.add_argument("--motion-stride", type=int, default=2)
     parser.add_argument("--motion-threshold", type=float, default=30)
     parser.add_argument("--inpaint-method", choices=("telea", "temporal", "reflect", "import"), default="temporal")
@@ -615,11 +664,29 @@ def parse_args(argv=None):
         parser.error("fps and duration must be positive")
     if not 0 <= args.mask_score <= 1 or not np.isfinite(args.motion_threshold) or args.motion_threshold <= 0:
         parser.error("mask-score must be in [0, 1] and motion-threshold must be positive")
+    if not 0 <= args.gsam2_box_threshold <= 1 or not 0 <= args.gsam2_text_threshold <= 1 or args.gsam2_prompt_frame < 0:
+        parser.error("gsam2 thresholds must be in [0, 1] and gsam2-prompt-frame must be >= 0")
+    if args.mask_method == "gsam2" and ("all" in args.steps or "masks" in args.steps) and not args.mask_prompt:
+        parser.error("--mask-prompt is required for --mask-method gsam2 (e.g. --mask-prompt 'water.')")
     if min(args.mask_dilate, args.inpaint_neighbors) < 0 or min(args.match_overlap, args.motion_stride) < 1:
         parser.error("invalid radius, overlap or stride")
+    if args.run_dir is None and args.output_dir is None:
+        if args.video is None:
+            parser.error("Provide --video (to auto-create a run folder under --results-root), --run-dir, or --output-dir")
+        args.run_dir = build_run_dir(args.video.stem, results_root=args.results_root)
+    if args.run_dir is not None:
+        args.run_dir = args.run_dir.resolve()
+        if args.run_dir == ROOT or args.run_dir in ROOT.parents:
+            parser.error("run-dir must be a dedicated output folder, not the repository or its parent")
+        if args.output_dir is None:
+            args.output_dir = args.run_dir / "dataset"
+        if args.work_dir is None:
+            args.work_dir = args.run_dir / "_pipeline"
     if args.output_dir.resolve() == ROOT or args.output_dir.resolve() in ROOT.parents:
         parser.error("output-dir must be a dedicated dataset folder, not the repository or its parent")
     args.output_dir = args.output_dir.resolve()
+    if args.run_dir is None and args.output_dir.name == "dataset" and args.output_dir.parent.name.startswith("gavs_"):
+        args.run_dir = args.output_dir.parent
     args.work_dir = (args.work_dir or args.output_dir / "_pipeline").resolve()
     defaults = {"frames_dir": args.work_dir / "frames", "masks_dir": args.work_dir / "fg_mask",
                 "sparse_dir": args.work_dir / "reconstruction",
@@ -628,7 +695,8 @@ def parse_args(argv=None):
                 "inpainted_masks_dir": args.output_dir / "inpainted/fg_mask"}
     for key, default in defaults.items():
         setattr(args, key, (getattr(args, key) or default).resolve())
-    for key in ("video", "mask_source_dir", "inpaint_source_dir", "inpaint_mask_source_dir"):
+    for key in ("video", "mask_source_dir", "inpaint_source_dir", "inpaint_mask_source_dir",
+                "gsam2_root", "sam2_checkpoint", "gsam2_gdino_config", "gsam2_gdino_checkpoint"):
         if getattr(args, key):
             setattr(args, key, getattr(args, key).resolve())
     args.scene_images = args.output_dir / "images"
@@ -666,6 +734,9 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
+    if args.run_dir is not None:
+        print(f"Run folder: {args.run_dir}", flush=True)
+    print(f"Dataset folder: {args.output_dir}", flush=True)
     selected = STEPS if "all" in args.steps else tuple(step for step in STEPS if step in args.steps)
     functions = dict(zip(STEPS, (extract_frames, generate_dynamic_masks, reconstruct_scene,
         prepare_geometry, export_metadata, generate_inpainted_images, generate_inpainted_masks,

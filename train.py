@@ -1,6 +1,9 @@
 import os
+import sys
 import time
 import logging
+import subprocess
+from pathlib import Path
 import torch
 import hydra
 import torch.optim as optim
@@ -15,7 +18,10 @@ from lightning.fabric import Fabric
 from lightning.fabric.strategies import DDPStrategy
 
 from datasets.util import create_datasets, create_dataloader
+from misc.run_dir import register_hydra_resolvers
 from trainer import Trainer
+
+register_hydra_resolvers()
 
 def run_epoch(fabric,
               trainer,
@@ -144,8 +150,11 @@ def main(cfg: DictConfig):
     # init wandb 
     if fabric.is_global_zero:
         if cfg.train.logging:
-            display_name = output_dir.split('/')[-2] + '-' + output_dir.split('/')[-1]
-            wandb.init(project='GaVS', name=display_name)
+            out_path = Path(output_dir)
+            display_name = f"{out_path.parent.name}-{out_path.name}" if out_path.parent.name else out_path.name
+            wandb_dir = os.environ.get("WANDB_DIR") or output_dir
+            os.makedirs(wandb_dir, exist_ok=True)
+            wandb.init(project='GaVS', name=display_name, dir=wandb_dir)
             trainer.set_logger(wandb)
     
     # launch training
@@ -154,49 +163,53 @@ def main(cfg: DictConfig):
     print('staring training, num_epochs:', cfg.optimiser.num_epochs)
     for trainer.epoch in range(cfg.optimiser.num_epochs):
         run_epoch(fabric, trainer, train_loader, optimiser, lr_scheduler, sampler)
-        if sampler:
+        if sampler and trainer.epoch + 1 < cfg.optimiser.num_epochs:
             sampler.improve_window_size()
             train_loader = create_dataloader(cfg, train_dataset, sampler, split="train") # reinitialize dataloader with new sampler
+            train_loader = fabric.setup_dataloaders(train_loader)
 
-    # save last checkpoint
-    trainer.model.save_model(optimiser, trainer.step)
-
-    # run evaluation
-    run_evaluation(cfg, original_cwd)
+    # save last checkpoint and run evaluation on rank 0
+    if fabric.is_global_zero:
+        trainer.model.save_model(optimiser, trainer.step)
+        run_evaluation(cfg, original_cwd)
 
 def run_evaluation(cfg, original_cwd):
-    # get current absoluate path of working directory
-    current_dir = os.getcwd()
+    # get current absolute path of working directory
+    current_dir = Path(os.getcwd())
     # switch to project directory
     os.chdir(original_cwd)
 
-    template = "python evaluate.py \
-        train.mode='eval' \
-        hydra.run.dir={OUTPUT_DIR} \
-        +experiment=layered_gavs_eval \
-        dataset.data_path={DATA_DIR} \
-    "
+    eval_cmd = [
+        sys.executable,
+        "evaluate.py",
+        "train.mode=eval",
+        f"hydra.run.dir={current_dir}",
+        "+experiment=layered_gavs_eval",
+        f"dataset.data_path={cfg.dataset.data_path}",
+        f"dataset.stability={cfg.dataset.stability}",
+        f"dataset.stability_window={cfg.dataset.stability_window}",
+        f"dataset.use_inpainted_images={str(bool(cfg.dataset.use_inpainted_images)).lower()}",
+    ]
+    if not cfg.dataset.use_inpainted_images:
+        eval_cmd.append("dataset.pad_border_aug=0")
 
     print("Running evaluation")
-    eval_cmd = template.format(
-        OUTPUT_DIR=current_dir,
-        DATA_DIR=cfg.dataset.data_path,
-    )
-    print(eval_cmd)
-    os.system(eval_cmd)
+    print(" ".join(eval_cmd))
+    subprocess.run(eval_cmd, check=True)
 
     # wandb log evaluation results
-    result_path = current_dir + '/visualization'
-    # open the json file named 'numerical_results.json' and log the results
-    with open(result_path + '/numerical_results.json', 'r') as f:
-        results = json.load(f)
-        results = {'eval_scalar/' + k: v for k, v in results.items() if 'eval' in k}
-        wandb.log(results)
-    
-    # list all mp4 files in the visualization directory and log them to wandb with prefix 'eval_video/'
-    for file in os.listdir(result_path):
-        if file.endswith('.mp4'):
-            wandb.log({'eval_video/' + file: wandb.Video(result_path + '/' + file)})
+    if cfg.train.logging and wandb.run is not None:
+        result_path = current_dir / 'visualization'
+        # open the json file named 'numerical_results.json' and log the results
+        with open(result_path / 'numerical_results.json', 'r') as f:
+            results = json.load(f)
+            results = {'eval_scalar/' + k: v for k, v in results.items() if 'eval' in k}
+            wandb.log(results)
+        
+        # list all mp4 files in the visualization directory and log them to wandb with prefix 'eval_video/'
+        for file in os.listdir(result_path):
+            if file.endswith('.mp4'):
+                wandb.log({'eval_video/' + file: wandb.Video(str(result_path / file))})
 
 if __name__ == "__main__":
     main()

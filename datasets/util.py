@@ -45,14 +45,13 @@ class WindowSampler(Sampler):
         random.shuffle(indices)
         # split the indices into sub-groups of size batch_size
         self.indice_group = [indices[i:i + self.batch_size] for i in range(0, len(indices), self.batch_size)]
+        # if the last group is not full, remove it
+        if self.indice_group and len(self.indice_group[-1]) < self.batch_size:
+            self.indice_group.pop()
         # flatten the list into an 1-d array
         self.flatten_list = []
         for i in self.indice_group:
             self.flatten_list.extend(i)
-        # if the last group is not full, remove it
-        if len(self.indice_group[-1]) < self.batch_size:
-            self.indice_group.pop()
-            self.flatten_list = self.flatten_list[:-self.batch_size]
 
     def generate_indices(self):
         # generate indices for the dataset
@@ -97,7 +96,7 @@ def create_datasets(cfg, split="val"):
     )
 
     if cfg.train.window_sampler and split == "train":
-        sampler = sampler = WindowSampler(frame_size=len(dataset), stride_start=1, stride_delta=2, batch_size=cfg.data_loader.batch_size)
+        sampler = WindowSampler(frame_size=len(dataset), stride_start=1, stride_delta=2, batch_size=cfg.data_loader.batch_size)
     else:
         sampler = None
 

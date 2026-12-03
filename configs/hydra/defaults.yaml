@@ -1,8 +1,8 @@
 ---
 run:
-  dir: exp/${now:%Y-%m-%d}/${now:%H-%M-%S}
+  dir: ${gavs_run_dir:${dataset.data_path},${now:%Y%m%d_%H%M%S}}
 sweep:
-  dir: exp/${now:%Y-%m-%d}/${now:%H-%M-%S}
+  dir: ${gavs_run_dir:${dataset.data_path},${now:%Y%m%d_%H%M%S}}
   subdir: ${hydra.job.override_dirname}
 job:
   chdir: True

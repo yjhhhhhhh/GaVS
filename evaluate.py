@@ -1,5 +1,7 @@
 import os
 import json
+import math
+import subprocess
 import hydra
 import torch
 import logging
@@ -17,6 +19,9 @@ from hydra.core.hydra_config import HydraConfig
 from models.model import GaussianPredictor, to_device
 from evaluation.stabilization_evaluator import StabilizationEvaluator
 from datasets.util import create_datasets, create_dataloader
+from misc.run_dir import register_hydra_resolvers
+
+register_hydra_resolvers()
 
 def save_image(tensor, path):
     tensor = tensor.squeeze().detach().cpu().clamp(0, 1)
@@ -57,15 +62,24 @@ def interpolate_camera_K_and_T(K, T_c2w, focal_offset_start, focal_offset_end, z
         c2ws.append(c2w)
     return Ks, c2ws
 
-def stabilization_evaluate(model, cfg, evaluator, dataloader, save_dir, device=None, depth_min=0.1, depth_max=200, **kwargs):
+def resolve_export_fps(dataset, default_fps=24):
+    raw_fps = getattr(dataset, "data", {}).get("fps", default_fps)
+    try:
+        fps = float(raw_fps)
+    except (TypeError, ValueError):
+        return default_fps
+    if not math.isfinite(fps) or fps <= 0:
+        return default_fps
+    return int(fps) if fps.is_integer() else fps
+
+def stabilization_evaluate(model, cfg, evaluator, dataloader, save_dir, device=None, depth_min=0.1, depth_max=200, fps=24, **kwargs):
     save_dir = Path(save_dir)
     model_model = get_model_instance(model)
     model_model.set_eval()
 
     assert cfg.data_loader.batch_size == 1, "Only batch size 1 is supported for stabilization evaluation" 
 
-    if not os.path.exists(save_dir):
-        os.mkdir(save_dir)
+    os.makedirs(save_dir, exist_ok=True)
 
     # save rendered images
     logging.info("Generating Images")
@@ -104,7 +118,7 @@ def stabilization_evaluate(model, cfg, evaluator, dataloader, save_dir, device=N
                 pred_dir = os.path.join(save_dir, f'{target_frame_name}_{modality}')
                 pred_name = inputs[("frame_id", 0)][0]
                 if not os.path.exists(pred_dir):
-                    os.mkdir(pred_dir)
+                    os.makedirs(pred_dir, exist_ok=True)
                 save_image(pred, os.path.join(pred_dir, f"{pred_name}.png"))
         
     
@@ -115,8 +129,24 @@ def stabilization_evaluate(model, cfg, evaluator, dataloader, save_dir, device=N
     for target_frame_name in target_frame_names:
         for _, modality, _, _ in target_frame_names[target_frame_name]:
             dir_name = f"{target_frame_name}_{modality}"
-            os.system(f"ffmpeg -y -framerate 24 -i {os.path.join(save_dir, dir_name, name_template)} -c:v libx264 -pix_fmt yuv420p {os.path.join(save_dir, dir_name)}.mp4")
-            print(f"Video saved to {os.path.join(save_dir, dir_name)}.mp4")
+            out_video = save_dir / f"{dir_name}.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-framerate",
+                    str(fps),
+                    "-i",
+                    str(save_dir / dir_name / name_template),
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    str(out_video),
+                ],
+                check=True,
+            )
+            print(f"Video saved to {out_video} (fps={fps})")
 
     # quantitative evaluation
     eval_results = evaluator.metrics(save_dir / 'unstable_color', save_dir / 'stable_color_gauss')
@@ -172,8 +202,9 @@ def main(cfg: DictConfig):
     dataloader = create_dataloader(cfg, dataset, sampler=None, split=split)
 
     save_dir = Path(cfg.config.eval_dir)
+    fps = resolve_export_fps(dataset, default_fps=24)
     evaluator = StabilizationEvaluator()
-    stabilization_evaluate(model, cfg, evaluator, dataloader, save_dir, device=device)
+    stabilization_evaluate(model, cfg, evaluator, dataloader, save_dir, device=device, fps=fps)
 
 if __name__ == "__main__":
     main()

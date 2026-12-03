@@ -116,7 +116,7 @@ class GaVSDataset(data.Dataset):
     def estimate_depth_scale(self, k=64):
         print('calling metric depth and compute the depth scale from colmap sparse results ... ')
         random.seed(1737)
-        random_indices = random.sample(range(len(self)), k)
+        random_indices = random.sample(range(len(self)), min(k, len(self)))
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
         scales = []
@@ -187,8 +187,8 @@ class GaVSDataset(data.Dataset):
 
         # in the case of padding, we need to shift the x and y coordinates (x, y are in range [-1, 1])
         if self.board_aug_pad > 0:
-            sparse_depth[:, 0] *= W_src / (W_src + 2 * self.board_aug_pad)
-            sparse_depth[:, 1] *= H_src / (H_src + 2 * self.board_aug_pad)
+            sparse_depth[:, 0] *= (W_src - 2 * self.board_aug_pad) / W_src
+            sparse_depth[:, 1] *= (H_src - 2 * self.board_aug_pad) / H_src
 
         return sparse_depth
 
